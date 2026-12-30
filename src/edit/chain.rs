@@ -5,7 +5,7 @@
 
 use super::out::{Kind, ext};
 use super::wish::{Takes, WISHES, Wish};
-use super::work::Work;
+use super::work::{Timing, Work};
 use ffskill::cache::{Cache, identity};
 use ffskill::py::{sha256_hex, shell_quote};
 use serde_json::{Value, json};
@@ -41,6 +41,7 @@ const COLOUR: &[&str] = &["behind", "brightness", "contrast", "saturation", "gra
 const DRAWN: &[&str] = &[
     "captions",
     "captions_to",
+    "captions_clock",
     "old_captions",
     "title",
     "letters",
@@ -249,6 +250,7 @@ impl Call {
             "letters_size",
             "old_captions",
             "captions_to",
+            "captions_clock",
         ];
         if both(written) || both(looks) {
             return None;
@@ -381,14 +383,102 @@ pub fn begin(words: &[String], w: &Wish, work: &Work) -> Option<Way> {
     Some(all)
 }
 
+/// Saved source-to-output timing map of an earlier `edit` that cut, trimmed, or retimed a clip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriorEdit {
+    pub source: String,
+    pub source_seconds: f64,
+    pub parts: Vec<Timing>,
+}
+
+/// Strip trailing language suffixes (`talk.en.srt`, `talk_pt-BR.vtt`) to compare media/sidecar stems.
+fn base_stem(path: &str) -> Option<String> {
+    let stem = std::path::Path::new(path).file_stem()?.to_str()?;
+    let lower = stem.to_lowercase();
+    if let Some((head, tail)) = lower.rsplit_once(['.', '_', ' ']) {
+        let code = tail
+            .split('-')
+            .next_back()
+            .filter(|c| c.len() == 2 && tail.len() != 5)
+            .unwrap_or_else(|| tail.split('-').next().unwrap_or(tail));
+        if !head.is_empty() && ffskill::tools::caption::is_language(code) {
+            return Some(head.to_string());
+        }
+    }
+    Some(lower)
+}
+
+/// Whether `captions_path` shares the stem of the pre-cut `source_path` rather than the edited `input_path`.
+pub fn looks_like_source_sidecar(captions_path: &str, input_path: &str, source_path: &str) -> bool {
+    let (Some(cap), Some(src), Some(inp)) = (
+        base_stem(captions_path),
+        base_stem(source_path),
+        base_stem(input_path),
+    ) else {
+        return false;
+    };
+    cap == src && src != inp
+}
+
+/// Load the saved source-to-output timing map for a file produced by an earlier time-modifying `edit`.
+pub fn prior_edit(input_path: &str) -> Option<PriorEdit> {
+    let kept = place(input_path)?.get(WHAT, &Value::Null)?;
+    let same = |f: &Value| identity(f[0].as_str().unwrap_or("")).as_deref() == f[1].as_str();
+    if !same(&kept["made"]) {
+        return None;
+    }
+    let timing = kept.get("timing")?;
+    let source = timing.get("source")?.as_str()?.to_string();
+    let source_seconds = timing.get("source_seconds")?.as_f64()?;
+    let parts_v = timing.get("parts")?.as_array()?;
+    let mut parts = Vec::with_capacity(parts_v.len());
+    for p in parts_v {
+        let begins = p.get("begins")?.as_f64()?;
+        let speed = p.get("speed")?.as_f64()?;
+        let stretches = p
+            .get("stretches")?
+            .as_array()?
+            .iter()
+            .map(|pair| Some((pair.get(0)?.as_f64()?, pair.get(1)?.as_f64()?)))
+            .collect::<Option<Vec<_>>>()?;
+        parts.push(Timing {
+            stretches,
+            begins,
+            speed,
+        });
+    }
+    (!parts.is_empty()).then_some(PriorEdit {
+        source,
+        source_seconds,
+        parts,
+    })
+}
+
 /// Remember how this file was made, for a call that goes on from it.
-pub fn keep(way: Option<Way>, work: &Work) {
+pub fn keep(way: Option<Way>, w: &Wish, work: &Work) {
     let video = ["mp4", "mov", "mkv", "m4v"].contains(&ext(&work.output).as_str());
     let (Some(way), Some(cache)) = (way.filter(|_| video), place(&work.output)) else {
         return;
     };
     let made = json!([work.output, identity(&work.output)]);
-    let all = json!({"call": way.call.kept(), "encodes": way.encodes, "files": known(&way.files), "made": made, "cwd": here()});
+    let mut all = json!({"call": way.call.kept(), "encodes": way.encodes, "files": known(&way.files), "made": made, "cwd": here()});
+    if w.inputs.len() == 1 && !work.whole(w) {
+        let parts: Vec<Value> = (0..work.parts.len())
+            .map(|i| {
+                let t = work.timing(i, w.speed);
+                json!({
+                    "stretches": t.stretches,
+                    "begins": t.begins,
+                    "speed": t.speed,
+                })
+            })
+            .collect();
+        all["timing"] = json!({
+            "source": work.parts[0].src.path,
+            "source_seconds": work.parts[0].src.seconds,
+            "parts": parts,
+        });
+    }
     cache.put(WHAT, &Value::Null, &all);
 }
 

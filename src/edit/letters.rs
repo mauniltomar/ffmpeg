@@ -2,7 +2,7 @@
 //! title, and what somebody wants written there for a while.
 
 use super::picture::Graph;
-use super::wish::{At, LetterSize, Letters as Wanted, Wish};
+use super::wish::{At, CaptionsClock, LetterSize, Letters as Wanted, Wish};
 use super::work::{Timing, Work};
 use crate::make::cache::Cache;
 use crate::make::captions as drawn;
@@ -39,6 +39,8 @@ pub struct Said {
     pub language: String,
     /// What was done, in a few words.
     pub did: String,
+    /// Non-None when an external caption file looks timed to a pre-cut source instead of the edited input.
+    pub clock_mismatch: Option<String>,
     look: Look,
     letters: Letters,
 }
@@ -191,6 +193,7 @@ pub fn of(w: &Wish, work: &Work, wanted: &str) -> Said {
         }
         return Said {
             did: format!("captions from {from}{}", captions::doubtful(&odd)),
+            clock_mismatch: None,
             pages: out,
             language,
             look,
@@ -204,13 +207,80 @@ pub fn of(w: &Wish, work: &Work, wanted: &str) -> Said {
             "it has to be .srt or .vtt",
         );
     }
-    // from the source's clock to the output's: a single input's words move with its cuts
+    // from the source's clock to the output's: a single input's words move with its cuts;
+    // in a two-step edit, --captions-clock source reuses the saved cut map from step 1.
     let end = work.seconds();
-    let parts = (w.inputs.len() == 1).then(|| {
-        (0..work.parts.len())
-            .map(|i| work.timing(i, w.speed))
-            .collect::<Vec<_>>()
-    });
+    let current_cuts = w.inputs.len() == 1 && !work.whole(w);
+    let prior = (w.inputs.len() == 1 && work.whole(w))
+        .then(|| super::chain::prior_edit(&w.inputs[0].path))
+        .flatten();
+    let mut remapped = false;
+    let mut clock_mismatch = None;
+    let parts: Option<Vec<Timing>> = match w.captions_clock {
+        CaptionsClock::Output => None,
+        CaptionsClock::Source => {
+            if current_cuts {
+                remapped = true;
+                Some(
+                    (0..work.parts.len())
+                        .map(|i| work.timing(i, w.speed))
+                        .collect(),
+                )
+            } else if let Some(p) = &prior {
+                remapped = true;
+                Some(p.parts.clone())
+            } else if w.inputs.len() == 1 {
+                Some(
+                    (0..work.parts.len())
+                        .map(|i| work.timing(i, w.speed))
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        }
+        CaptionsClock::Auto => {
+            if current_cuts {
+                remapped = true;
+                Some(
+                    (0..work.parts.len())
+                        .map(|i| work.timing(i, w.speed))
+                        .collect(),
+                )
+            } else {
+                if let Some(p) = &prior {
+                    let same_stem = super::chain::looks_like_source_sidecar(
+                        wanted,
+                        &w.inputs[0].path,
+                        &p.source,
+                    );
+                    let past_end = cues
+                        .iter()
+                        .any(|c| c.1 > end + 0.05 && c.1 <= p.source_seconds + 0.05);
+                    if same_stem || past_end {
+                        let shifted = shifted_cues(&cues, &p.parts);
+                        if !shifted.is_empty() {
+                            note(format!(
+                                "{wanted} looks timed to pre-cut source {} ({} of {} cues shift across removed cuts in {}); run in one edit call or pass --captions-clock source to remap",
+                                p.source,
+                                shifted.len(),
+                                cues.len(),
+                                w.inputs[0].path,
+                            ));
+                            clock_mismatch = Some(format!(
+                                "{} of {} cues still use pre-cut source timing from {} (first shifted cue #{})",
+                                shifted.len(),
+                                cues.len(),
+                                p.source,
+                                shifted[0],
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+        }
+    };
     let went = |a: f64, b: f64| match &parts {
         Some(parts) => Timing::across(parts, a, b),
         _ if a < end => vec![(a, b)],
@@ -245,13 +315,33 @@ pub fn of(w: &Wish, work: &Work, wanted: &str) -> Said {
     if out.is_empty() {
         note("no cue falls into what is kept: there are no captions");
     }
+    let did = if remapped {
+        format!("{} captions (remapped to the edited timeline)", out.len())
+    } else {
+        format!("{} captions", out.len())
+    };
     Said {
-        did: format!("{} captions", out.len()),
+        did,
+        clock_mismatch,
         pages: out,
         language: named(wanted).unwrap_or_else(|| language.into()),
         look,
         letters,
     }
+}
+
+/// 1-based indices of cues whose timestamps change when mapped through `parts`.
+pub fn shifted_cues(cues: &[(f64, f64, String)], parts: &[Timing]) -> Vec<usize> {
+    cues.iter()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            let mapped = Timing::across(parts, c.0, c.1);
+            let unchanged = mapped.len() == 1
+                && (mapped[0].0 - c.0).abs() < 0.02
+                && (mapped[0].1 - c.1).abs() < 0.02;
+            (!unchanged).then_some(idx + 1)
+        })
+        .collect()
 }
 
 /// The captions as the text of a `.srt`, a `.vtt` or, without times, a `.txt`.
@@ -476,6 +566,48 @@ fn laid(w: &Wish, f: &Frame, l: &Wanted, room: f64) -> drawn::Block {
         None => f.width.min(f.height) as f64 * 0.075,
     } as f32;
     let block = draw(size);
-    let k = (widest / block.width.max(1.0)).min(f.height as f32 * 0.9 / block.height.max(1.0));
+    let k =
+        (widest / block.width.max(1.0)).min(f.height as f64 as f32 * 0.9 / block.height.max(1.0));
     if k < 1.0 { draw(size * k) } else { block }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edit::chain::looks_like_source_sidecar;
+
+    #[test]
+    fn shifted_cues_flags_cues_crossing_or_following_a_cut() {
+        let parts = vec![Timing {
+            stretches: vec![(0.0, 4.0), (6.0, 10.0)],
+            begins: 0.0,
+            speed: 1.0,
+        }];
+        let cues = vec![
+            (1.0, 1.8, "Before".into()),
+            (3.4, 6.6, "Across".into()),
+            (7.0, 7.8, "After".into()),
+        ];
+        // Cue 1 is before the cut (unchanged); cue 2 crosses it; cue 3 follows it.
+        assert_eq!(shifted_cues(&cues, &parts), vec![2, 3]);
+    }
+
+    #[test]
+    fn looks_like_source_sidecar_distinguishes_source_from_output_srt() {
+        assert!(looks_like_source_sidecar("talk.srt", "cut.mp4", "talk.mp4"));
+        assert!(looks_like_source_sidecar(
+            "/tmp/talk.en.srt",
+            "/tmp/cut.mp4",
+            "/tmp/talk.mp4"
+        ));
+        assert!(!looks_like_source_sidecar("cut.srt", "cut.mp4", "talk.mp4"));
+        assert!(!looks_like_source_sidecar(
+            "edited.srt",
+            "cut.mp4",
+            "talk.mp4"
+        ));
+        assert!(!looks_like_source_sidecar(
+            "talk.srt", "talk.mp4", "talk.mp4"
+        ));
+    }
 }

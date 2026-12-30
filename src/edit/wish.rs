@@ -93,6 +93,15 @@ pub enum LetterSize {
     Part(f64),
 }
 
+/// Which timeline an external caption file is timed to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptionsClock {
+    #[default]
+    Auto,
+    Source,
+    Output,
+}
+
 /// One file of the call and the stretches of it to use; none is all of it.
 #[derive(Clone, Debug)]
 pub struct Input {
@@ -142,6 +151,7 @@ pub struct Wish {
     /// More files of captions: each becomes a track of its own.
     pub more_captions: Vec<String>,
     pub captions_to: Vec<To>,
+    pub captions_clock: CaptionsClock,
     /// Subtitles that are in the picture already.
     pub old_captions: Old,
     pub title: Option<String>,
@@ -250,6 +260,7 @@ pub const WISHES: &[(&[&str], &str, Takes, &str)] = &[
     (&["--saturation"], "saturation", One, "+20% is more colour, -20% less"),
     (&["--captions", "--subtitles", "--subs", "--srt", "--burn-subtitles"], "captions", One, "write the words of this .srt or .vtt on the picture; auto: listen and write what is said. Several, each a track to choose: --captions en.srt --captions ja.srt --captions-to track"),
     (&["--captions-to", "--subtitles-to", "--subs-to"], "captions_to", One, "where they go instead: a file (talk.srt, talk.vtt), or track: whoever watches can turn them on"),
+    (&["--captions-clock", "--subtitles-clock"], "captions_clock", One, "which timeline external captions use: auto (default), source (remap through cuts, including a prior edit's cut map), or output (already on the edited clock)"),
     (&["--old-captions", "--old-subtitles", "--burned-in", "--hardsubs"], "old_captions", One, "subtitles that are in the picture already: cut leaves them out of the frame (done when it is cropped and new ones are written), keep leaves them in"),
     (&["--title"], "title", One, "a line over the first seconds"),
     (&["--text", "--add-text"], "letters", Many, "letters on the picture: \"ANNA\", or for a while: \"ANNA@1-4\". As often as you like"),
@@ -945,6 +956,14 @@ pub fn read() -> Wish {
             .or_else(|| (words_only || !captions_to.is_empty()).then(|| "auto".into())),
         more_captions,
         captions_to,
+        captions_clock: text("captions_clock").map_or(CaptionsClock::Auto, |v| {
+            match v.to_lowercase().as_str() {
+                "auto" => CaptionsClock::Auto,
+                "source" | "input" => CaptionsClock::Source,
+                "output" | "edited" => CaptionsClock::Output,
+                _ => wrong("captions_clock", &v, "auto, source or output"),
+            }
+        }),
         old_captions: text("old_captions").map_or(Old::Auto, |v| match v.to_lowercase().as_str() {
             "remove" | "off" | "out" | "crop" => Old::Cut,
             v => Old::named(v).unwrap_or_else(|| wrong("old_captions", v, "cut or keep")),

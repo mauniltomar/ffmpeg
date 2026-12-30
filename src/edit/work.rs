@@ -87,6 +87,8 @@ pub struct Work {
     pub about: Option<(Option<String>, Vec<String>)>,
     /// How many captions there are.
     pub cues: Option<usize>,
+    /// Set when an external caption file looks timed to a pre-cut source instead of the edited input.
+    pub caption_clock_mismatch: Option<String>,
     /// Captions that go into the file as tracks, and their languages.
     pub tracks: Vec<(String, String)>,
     /// The input's own subtitles that stay: which of them, how each is written, and its language.
@@ -133,10 +135,11 @@ impl Work {
 }
 
 /// Reuse one clock per part for words, external cues and chapters.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Timing {
     pub stretches: Vec<(f64, f64)>,
-    begins: f64,
-    speed: f64,
+    pub begins: f64,
+    pub speed: f64,
 }
 
 impl Timing {
@@ -594,6 +597,7 @@ pub fn plan(w: &Wish) -> Work {
         faces: vec![],
         about: None,
         cues: None,
+        caption_clock_mismatch: None,
         tracks: vec![],
         own_tracks: vec![],
         keep_picture: false,
